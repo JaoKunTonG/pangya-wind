@@ -1,0 +1,508 @@
+name: Build Pangya Wind APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+
+      - name: Generate project files
+        run: |
+          mkdir -p app/src/main/java/com/pangya/wind
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "PangyaWind"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.pangya.wind"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.pangya.wind"
+                  minSdk = 26; targetSdk = 34
+                  versionCode = 1; versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies { implementation("com.google.mlkit:text-recognition:16.0.1") }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application
+                  android:label="Pangya Wind"
+                  android:icon="@android:drawable/ic_menu_compass"
+                  android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".OverlayService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/pangya/wind/MainActivity.kt <<'EOF'
+          package com.pangya.wind
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(Button(this).apply {
+                      text = "เริ่มหน้าต่างลอย"; textSize = 20f; setOnClickListener { start() }
+                  })
+                  if (Build.VERSION.SDK_INT >= 33)
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
+              }
+
+              private fun start() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "อนุญาต 'แสดงทับแอปอื่น' แล้วกลับมากดอีกครั้ง", Toast.LENGTH_LONG).show()
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                      return
+                  }
+                  val mpm = getSystemService(MediaProjectionManager::class.java)
+                  startActivityForResult(mpm.createScreenCaptureIntent(), 1)
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 1 && resultCode == RESULT_OK && data != null) {
+                      startForegroundService(
+                          Intent(this, OverlayService::class.java)
+                              .putExtra("code", resultCode).putExtra("data", data))
+                      finish()
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/pangya/wind/OverlayService.kt <<'EOF'
+          package com.pangya.wind
+
+          import android.app.*
+          import android.content.*
+          import android.content.pm.ServiceInfo
+          import android.content.res.Configuration
+          import android.graphics.*
+          import android.graphics.drawable.GradientDrawable
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.*
+          import android.view.*
+          import android.widget.*
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import kotlin.math.*
+
+          data class Club(val name: String, val maxY: Double, val kLat: Double, val kLong: Double)
+
+          val CLUBS = listOf(
+              Club("1W", 230.0, 0.30, 3.0), Club("2W", 210.0, 0.28, 2.8), Club("3W", 190.0, 0.26, 2.6),
+              Club("2I", 180.0, 0.24, 2.4), Club("3I", 170.0, 0.23, 2.2), Club("4I", 160.0, 0.22, 2.0),
+              Club("5I", 150.0, 0.21, 1.9), Club("6I", 140.0, 0.20, 1.8), Club("7I", 130.0, 0.19, 1.6),
+              Club("8I", 120.0, 0.18, 1.4), Club("9I", 100.0, 0.16, 1.2), Club("PW", 80.0, 0.14, 1.0),
+              Club("SW", 40.0, 0.12, 0.8))
+
+          val COURSES = listOf("Blue Lagoon", "Blue Water", "Sepia Wind", "Wind Hill", "Wiz Wiz",
+              "West Wiz", "Blue Moon", "Silvia Cannon", "Ice Cannon", "White Wiz", "Shining Sand",
+              "Pink Wind", "Deep Inferno", "Eastern Valley", "Ice Spa", "Lost Seaway",
+              "Chronicle 1 Chaos", "Ice Inferno", "Wiz City", "Abbot Mine", "Mystic Ruins", "Grand Zodiac")
+
+          const val K_HEIGHT = 1.1
+          const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+          const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+
+          class OverlayService : Service() {
+              private lateinit var wm: WindowManager
+              private lateinit var prefs: SharedPreferences
+              private var projection: MediaProjection? = null
+              private var reader: ImageReader? = null
+              private var vd: VirtualDisplay? = null
+              private var lastFrame: Bitmap? = null
+              private var capW = 0; private var capH = 0
+              private val ui = Handler(Looper.getMainLooper())
+              private val ocr = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+
+              private lateinit var root: LinearLayout
+              private lateinit var extraBox: ScrollView
+              private lateinit var params: WindowManager.LayoutParams
+              private lateinit var tvResult: TextView
+              private lateinit var tvInfo: TextView
+              private val refreshers = mutableListOf<() -> Unit>()
+
+              private var wind = 0.0; private var angle = 0.0; private var dist = 230.0; private var height = 0.0
+              private var courseIdx = 0; private var hole = 1; private var clubIdx = 0
+              private var auto = false; private var busy = false
+
+              private val autoTask = object : Runnable {
+                  override fun run() { readAndCalc(); if (auto) ui.postDelayed(this, 700) }
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (projection != null || intent == null) return START_NOT_STICKY
+                  startFg()
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  prefs = getSharedPreferences("wind", MODE_PRIVATE)
+                  @Suppress("DEPRECATION")
+                  val data: Intent = (if (Build.VERSION.SDK_INT >= 33)
+                      intent.getParcelableExtra("data", Intent::class.java)
+                  else intent.getParcelableExtra<Intent>("data")) ?: return START_NOT_STICKY
+                  val mpm = getSystemService(MediaProjectionManager::class.java)
+                  projection = mpm.getMediaProjection(intent.getIntExtra("code", 0), data)
+                  projection!!.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() { stopSelf() }
+                  }, ui)
+                  setupCapture()
+                  showOverlay()
+                  return START_NOT_STICKY
+              }
+
+              private fun startFg() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("wind", "Wind Calc", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "wind").setContentTitle("Pangya Wind")
+                      .setContentText("หน้าต่างลอยกำลังทำงาน").setSmallIcon(android.R.drawable.ic_menu_compass).build()
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  else startForeground(1, n)
+              }
+
+              private fun screenSize(): Point =
+                  if (Build.VERSION.SDK_INT >= 30) wm.maximumWindowMetrics.bounds.let { Point(it.width(), it.height()) }
+                  else Point().also { @Suppress("DEPRECATION") wm.defaultDisplay.getRealSize(it) }
+
+              private fun setupCapture() {
+                  val s = screenSize(); capW = s.x; capH = s.y
+                  reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
+                  vd = projection!!.createVirtualDisplay("pangya", capW, capH, resources.displayMetrics.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader!!.surface, null, null)
+              }
+
+              override fun onConfigurationChanged(newConfig: Configuration) {
+                  super.onConfigurationChanged(newConfig)
+                  if (vd == null) return
+                  val s = screenSize()
+                  if (s.x == capW && s.y == capH) return
+                  capW = s.x; capH = s.y
+                  val old = reader
+                  reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
+                  vd!!.resize(capW, capH, resources.displayMetrics.densityDpi)
+                  vd!!.surface = reader!!.surface
+                  old?.close(); lastFrame = null
+              }
+
+              private fun capture(): Bitmap? {
+                  val img = reader?.acquireLatestImage() ?: return lastFrame
+                  val w = img.width; val h = img.height
+                  val p = img.planes[0]
+                  val stridePx = p.rowStride / p.pixelStride
+                  val tmp = Bitmap.createBitmap(stridePx, h, Bitmap.Config.ARGB_8888)
+                  tmp.copyPixelsFromBuffer(p.buffer)
+                  img.close()
+                  lastFrame = if (stridePx == w) tmp else Bitmap.createBitmap(tmp, 0, 0, w, h)
+                  return lastFrame
+              }
+
+              private fun crop(key: String, f: Bitmap): Bitmap? {
+                  val v = prefs.getString("reg_$key", null)?.split(",")?.map { it.toFloat() } ?: return null
+                  val l = (v[0] * f.width).toInt().coerceIn(0, f.width - 1)
+                  val t = (v[1] * f.height).toInt().coerceIn(0, f.height - 1)
+                  val r = (v[2] * f.width).toInt().coerceIn(l + 1, f.width)
+                  val b = (v[3] * f.height).toInt().coerceIn(t + 1, f.height)
+                  return Bitmap.createBitmap(f, l, t, r - l, b - t)
+              }
+
+              private fun ocrNumber(b: Bitmap, cb: (Double?) -> Unit) {
+                  val big = Bitmap.createScaledBitmap(b, b.width * 3, b.height * 3, true)
+                  ocr.process(InputImage.fromBitmap(big, 0))
+                      .addOnSuccessListener { t ->
+                          val s = t.text.replace(',', '.').replace('O', '0').replace('o', '0')
+                          cb(Regex("-?\\d+(\\.\\d+)?").find(s)?.value?.toDoubleOrNull())
+                      }
+                      .addOnFailureListener { cb(null) }
+              }
+
+              private fun readAngle(b: Bitmap): Double? {
+                  val w = b.width; val h = b.height
+                  val px = IntArray(w * h); b.getPixels(px, 0, w, 0, 0, w, h)
+                  val hsv = FloatArray(3); val cx = w / 2.0; val cy = h / 2.0
+                  val pts = ArrayList<Triple<Double, Int, Int>>()
+                  for (y in 0 until h) for (x in 0 until w) {
+                      Color.colorToHSV(px[y * w + x], hsv)
+                      if ((hsv[0] <= 20f || hsv[0] >= 340f) && hsv[1] > 0.45f && hsv[2] > 0.45f)
+                          pts.add(Triple((x - cx).pow(2) + (y - cy).pow(2), x, y))
+                  }
+                  if (pts.size < 10) return null
+                  pts.sortByDescending { it.first }
+                  val tip = pts.take(max(5, pts.size / 20))
+                  val tx = tip.map { it.second }.average(); val ty = tip.map { it.third }.average()
+                  return (Math.toDegrees(atan2(tx - cx, cy - ty)) + 360) % 360
+              }
+
+              private fun readAndCalc() {
+                  if (busy) return
+                  val f = capture() ?: run { tvInfo.text = "ยังไม่มีภาพหน้าจอ"; return }
+                  if (prefs.getString("reg_wind", null) == null) { tvInfo.text = "ยังไม่ได้ตั้งกรอบอ่านจอ"; return }
+                  crop("compass", f)?.let { c -> readAngle(c)?.let { angle = it } }
+                  val jobs = listOf(Triple("wind", 0.0, 15.0), Triple("dist", 0.0, 400.0), Triple("height", -60.0, 60.0))
+                      .mapNotNull { (k, lo, hi) -> crop(k, f)?.let { Triple(k, it, lo..hi) } }
+                  if (jobs.isEmpty()) { recalc(); return }
+                  busy = true
+                  var left = jobs.size
+                  for ((k, img, range) in jobs) ocrNumber(img) { v ->
+                      if (v != null && v in range) when (k) { "wind" -> wind = v; "dist" -> dist = v; else -> height = v }
+                      if (--left == 0) { busy = false; recalc() }
+                  }
+              }
+
+              private fun biasKey() = "bias|${COURSES[courseIdx]}|$hole|${CLUBS[clubIdx].name}"
+
+              private fun recalc() {
+                  val c = CLUBS[clubIdx]
+                  val a = Math.toRadians(angle)
+                  val wLat = wind * sin(a); val wLong = wind * cos(a)
+                  val eff = dist + height * K_HEIGHT - wLong * c.kLong
+                  val ratio = max(eff, 0.0) / c.maxY
+                  val aim = -wLat * c.kLat * min(ratio, 1.2) + prefs.getFloat(biasKey(), 0f)
+                  tvResult.text = "แรง %.1f%%  |  เล็ง%s %.2f PB".format(ratio * 100, if (aim > 0) "ขวา" else "ซ้าย", abs(aim))
+                  tvInfo.text = "ลม %.1f @ %.0f° · ระยะจริง %.1fy · ขวาง %+.2f · หน้า/หลัง %+.2f%s".format(
+                      wind, angle, eff, wLat, wLong, if (ratio > 1) "\n⚠ เกินระยะไม้ ควรเปลี่ยนไม้" else "")
+                  refreshers.forEach { it() }
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun txt(s: String, size: Float = 12f, color: Int = Color.WHITE) =
+                  TextView(this).apply { text = s; textSize = size; setTextColor(color) }
+
+              private fun btn(s: String, onClick: () -> Unit) = Button(this).apply {
+                  text = s; textSize = 11f; setTextColor(Color.WHITE); isAllCaps = false
+                  minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+                  setPadding(dp(9), dp(5), dp(9), dp(5))
+                  background = GradientDrawable().apply { setColor(0x993C8CFF.toInt()); cornerRadius = dp(6).toFloat() }
+                  setOnClickListener { onClick() }
+              }
+
+              private fun row(vararg v: View) = LinearLayout(this).apply {
+                  gravity = Gravity.CENTER_VERTICAL
+                  v.forEach { addView(it, LinearLayout.LayoutParams(WRAP, WRAP).apply { marginEnd = dp(4); topMargin = dp(4) }) }
+              }
+
+              private fun stepper(label: () -> String, minus: () -> Unit, plus: () -> Unit): View {
+                  val tv = txt(label()).apply { gravity = Gravity.CENTER }
+                  refreshers += { tv.text = label() }
+                  return LinearLayout(this).apply {
+                      gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(3), dp(4), 0)
+                      addView(btn("−") { minus(); recalc() })
+                      addView(tv, LinearLayout.LayoutParams(0, WRAP, 1f))
+                      addView(btn("+") { plus(); recalc() })
+                  }
+              }
+
+              private fun pair(a: View, b: View) = LinearLayout(this).apply {
+                  addView(a, LinearLayout.LayoutParams(0, WRAP, 1f)); addView(b, LinearLayout.LayoutParams(0, WRAP, 1f))
+              }
+
+              private fun addBias(d: Float) = prefs.edit().putFloat(biasKey(), prefs.getFloat(biasKey(), 0f) + d).apply()
+
+              private fun showOverlay() {
+                  root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(10), dp(8), dp(10), dp(10))
+                      background = GradientDrawable().apply {
+                          setColor(0xCC0F1423.toInt()); cornerRadius = dp(12).toFloat(); setStroke(dp(1), 0x7878C8FF)
+                      }
+                      alpha = prefs.getFloat("alpha", 0.85f)
+                  }
+                  val title = txt("≡ ลากตรงนี้เพื่อย้าย", 12f, 0xFF7FD3FF.toInt())
+                  root.addView(LinearLayout(this).apply {
+                      gravity = Gravity.CENTER_VERTICAL
+                      addView(title, LinearLayout.LayoutParams(0, WRAP, 1f))
+                      addView(btn("–") { extraBox.visibility = if (extraBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE })
+                      addView(btn("×") { stopSelf() })
+                  })
+                  tvResult = txt("-", 16f, 0xFF7CFF9B.toInt()).apply { typeface = Typeface.DEFAULT_BOLD }
+                  tvInfo = txt("", 10f, 0xFFB8C7D9.toInt())
+                  root.addView(tvResult); root.addView(tvInfo)
+
+                  val autoBtn = btn("Auto: ปิด") {}
+                  autoBtn.setOnClickListener {
+                      auto = !auto; autoBtn.text = if (auto) "Auto: เปิด" else "Auto: ปิด"
+                      ui.removeCallbacks(autoTask); if (auto) ui.post(autoTask)
+                  }
+                  root.addView(row(btn("อ่านจอ+คำนวณ") { readAndCalc() }, autoBtn))
+
+                  val extra = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  extra.addView(stepper({ COURSES[courseIdx] },
+                      { courseIdx = (courseIdx - 1 + COURSES.size) % COURSES.size }, { courseIdx = (courseIdx + 1) % COURSES.size }))
+                  extra.addView(pair(
+                      stepper({ "หลุม $hole" }, { hole = if (hole > 1) hole - 1 else 18 }, { hole = hole % 18 + 1 }),
+                      stepper({ "ไม้ ${CLUBS[clubIdx].name}" },
+                          { clubIdx = (clubIdx - 1 + CLUBS.size) % CLUBS.size }, { clubIdx = (clubIdx + 1) % CLUBS.size })))
+                  extra.addView(pair(
+                      stepper({ "ลม %.1f".format(wind) }, { wind = max(0.0, wind - 0.5) }, { wind += 0.5 }),
+                      stepper({ "มุม %.0f°".format(angle) }, { angle = (angle + 355) % 360 }, { angle = (angle + 5) % 360 })))
+                  extra.addView(pair(
+                      stepper({ "ระยะ %.0fy".format(dist) }, { dist = max(0.0, dist - 1) }, { dist += 1 }),
+                      stepper({ "สูง %.1fm".format(height) }, { height -= 0.5 }, { height += 0.5 })))
+                  extra.addView(stepper({ "ชดเชยหลุมนี้ %+.2f PB".format(prefs.getFloat(biasKey(), 0f)) },
+                      { addBias(-0.05f) }, { addBias(0.05f) }))
+                  extra.addView(row(txt("ตั้งกรอบ:"), btn("ลม") { pickRegion("wind") }, btn("ทิศ") { pickRegion("compass") },
+                      btn("ระยะ") { pickRegion("dist") }, btn("สูง") { pickRegion("height") }))
+                  extra.addView(txt("ความทึบ", 10f))
+                  extra.addView(SeekBar(this).apply {
+                      max = 70; progress = (root.alpha * 100).toInt() - 30
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                              root.alpha = (p + 30) / 100f; prefs.edit().putFloat("alpha", root.alpha).apply()
+                          }
+                          override fun onStartTrackingTouch(s: SeekBar?) {}
+                          override fun onStopTrackingTouch(s: SeekBar?) {}
+                      })
+                  })
+                  extraBox = ScrollView(this).apply { addView(extra) }
+                  root.addView(extraBox, LinearLayout.LayoutParams(MATCH, dp(170)))
+
+                  params = WindowManager.LayoutParams(dp(300), WRAP,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                      PixelFormat.TRANSLUCENT).apply {
+                      gravity = Gravity.TOP or Gravity.START; x = prefs.getInt("x", 40); y = prefs.getInt("y", 60)
+                  }
+
+                  var sx = 0; var sy = 0; var tx = 0f; var ty = 0f
+                  title.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { sx = params.x; sy = params.y; tx = e.rawX; ty = e.rawY }
+                          MotionEvent.ACTION_MOVE -> {
+                              params.x = sx + (e.rawX - tx).toInt(); params.y = sy + (e.rawY - ty).toInt()
+                              wm.updateViewLayout(root, params)
+                          }
+                          MotionEvent.ACTION_UP -> prefs.edit().putInt("x", params.x).putInt("y", params.y).apply()
+                      }
+                      true
+                  }
+                  wm.addView(root, params)
+                  recalc()
+              }
+
+              private fun pickRegion(key: String) {
+                  val frame = capture() ?: run { tvInfo.text = "ยังจับภาพไม่ได้"; return }
+                  root.visibility = View.GONE
+                  val lp = WindowManager.LayoutParams(MATCH, MATCH,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT)
+                  if (Build.VERSION.SDK_INT >= 28)
+                      lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                  if (Build.VERSION.SDK_INT >= 30) lp.setFitInsetsTypes(0)
+                  wm.addView(Picker(frame, key) { rf ->
+                      prefs.edit().putString("reg_$key", "${rf.left},${rf.top},${rf.right},${rf.bottom}").apply()
+                      root.visibility = View.VISIBLE
+                      crop(key, frame)?.let { c ->
+                          if (key == "compass") tvInfo.text = "ทดสอบทิศ: ${readAngle(c)}"
+                          else ocrNumber(c) { tvInfo.text = "ทดสอบ [$key]: $it" }
+                      }
+                  }, lp)
+              }
+
+              inner class Picker(private val frame: Bitmap, private val key: String,
+                                 private val done: (RectF) -> Unit) : View(this@OverlayService) {
+                  private val a = PointF(); private val b = PointF()
+                  private val box = Paint().apply { color = Color.GREEN; style = Paint.Style.STROKE; strokeWidth = 4f }
+                  private val label = Paint().apply { color = Color.WHITE; textSize = 44f }
+
+                  override fun onDraw(c: Canvas) {
+                      c.drawBitmap(frame, null, Rect(0, 0, width, height), null)
+                      c.drawColor(0x66000000)
+                      c.drawText("ลากกรอบรอบ: $key", 40f, 70f, label)
+                      c.drawRect(min(a.x, b.x), min(a.y, b.y), max(a.x, b.x), max(a.y, b.y), box)
+                  }
+
+                  override fun onTouchEvent(e: MotionEvent): Boolean {
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { a.set(e.x, e.y); b.set(e.x, e.y) }
+                          MotionEvent.ACTION_MOVE -> b.set(e.x, e.y)
+                          MotionEvent.ACTION_UP -> {
+                              wm.removeView(this)
+                              done(RectF(min(a.x, b.x) / width, min(a.y, b.y) / height,
+                                         max(a.x, b.x) / width, max(a.y, b.y) / height))
+                              return true
+                          }
+                      }
+                      invalidate(); return true
+                  }
+              }
+
+              override fun onDestroy() {
+                  auto = false; ui.removeCallbacksAndMessages(null)
+                  if (::root.isInitialized) runCatching { wm.removeView(root) }
+                  vd?.release(); reader?.close(); projection?.stop(); ocr.close()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug
+
+      - name: Publish APK to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Pangya Wind (build ${{ github.run_number }})
+          files: app/build/outputs/apk/debug/app-debug.apk
