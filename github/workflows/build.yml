@@ -497,8 +497,8 @@ jobs:
           }
           EOF
 
-      - name: Build APK
-        run: gradle assembleDebug
+ - name: Build Debug APK
+  run: gradle assembleDebug --stacktrace --info
 
       - name: Publish APK to Releases
         uses: softprops/action-gh-release@v2
